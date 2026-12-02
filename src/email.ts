@@ -79,6 +79,9 @@ interface Strings {
   fxWtd: string;
   fxMtd: string;
   fxMissing: (n: number) => string;
+  provisionalTag: string;
+  fxProvisionalCount: (n: number) => string;
+  provisionalNote: (through: string | null) => string;
   stale: (date: string) => string;
   note: string;
 }
@@ -106,6 +109,12 @@ const STRINGS: Record<Lang, Strings> = {
     fxWtd: "week-to-date",
     fxMtd: "month-to-date",
     fxMissing: (n) => ` (${n} session${n === 1 ? "" : "s"} without gold price, excluded)`,
+    provisionalTag: " (provisional*)",
+    fxProvisionalCount: (n) => ` (incl. ${n} provisional*)`,
+    provisionalNote: (through) =>
+      through
+        ? `* Provisional: EVDS gold price last published for ${through}; later sessions use COMEX gold futures averaged over the Istanbul session (typical error ~0.4 bn USD per session). Revised automatically once EVDS publishes.`
+        : "* Provisional: EVDS gold price unavailable; the gold effect uses COMEX gold futures averaged over the Istanbul session (typical error ~0.4 bn USD per session).",
     stale: (date) =>
       `Warning: source data currently unreachable; figures are from the last successful update (${date}).`,
     note:
@@ -133,6 +142,12 @@ const STRINGS: Record<Lang, Strings> = {
     fxWtd: "hafta içi",
     fxMtd: "ay içi",
     fxMissing: (n) => ` (${n} seans altın fiyatı yok, hariç)`,
+    provisionalTag: " (geçici*)",
+    fxProvisionalCount: (n) => ` (${n} seans geçici*)`,
+    provisionalNote: (through) =>
+      through
+        ? `* Geçici: EVDS altın fiyatı en son ${through} için yayımlandı; sonraki seanslarda İstanbul seansı ortalamalı COMEX altın vadelisi kullanıldı (seans başına tipik sapma ~0,4 mlr USD). EVDS yayımlayınca kendiliğinden düzelir.`
+        : "* Geçici: EVDS altın fiyatı yok; altın etkisi İstanbul seansı ortalamalı COMEX altın vadelisinden hesaplandı (seans başına tipik sapma ~0,4 mlr USD).",
     stale: (date) =>
       `Uyarı: kaynak veriye şu an ulaşılamıyor; rakamlar son başarılı güncellemeye aittir (${date}).`,
     note:
@@ -163,25 +178,51 @@ function ongoingPoint<T extends { nowcast?: boolean }>(points: T[]): T | undefin
  * Tek ayrıştırma satırı: "- {etiket} ({önce} -> {sonra}[, nowcast]): Δ | altın | diğer".
  * Altın parçası null ise (soft-fail) yalnız Δ + "ayrıştırma yok" yazılır — asla "null" değil.
  */
-function flowLine(label: string, p: FlowPoint | undefined, s: Strings, lang: Lang, isOngoing: boolean): string {
+function flowLine(
+  label: string,
+  p: FlowPoint | undefined,
+  s: Strings,
+  lang: Lang,
+  isOngoing: boolean,
+  provisional = false,
+): string {
   if (!p) return `- ${label}: ${s.na}`;
   const range = `${fmtDate(p.prevTarih, lang)} -> ${fmtDate(p.tarih, lang)}${isOngoing ? s.nowcastTag : ""}`;
   const delta = `${fmtSigned(p.delta, lang)} ${s.unit}`;
   if (p.goldPriceEffect === null || p.otherPart === null) {
     return `- ${label} (${range}): ${delta} ${s.splitUnavailable}`;
   }
-  return `- ${label} (${range}): ${delta} | ${s.gold} ${fmtSigned(p.goldPriceEffect, lang)} | ${s.other} ${fmtSigned(p.otherPart, lang)}`;
+  return `- ${label} (${range}): ${delta} | ${s.gold} ${fmtSigned(p.goldPriceEffect, lang)} | ${s.other} ${fmtSigned(p.otherPart, lang)}${provisional ? s.provisionalTag : ""}`;
 }
 
-/** fxFlow toplamı (null'lar hariç) + kaç noktanın null olduğu. */
-function fxSum(points: FxFlowPoint[]): { sum: number; missing: number } {
+/** fxFlow toplamı (null'lar hariç) + null / geçerli / geçici nokta sayıları. */
+function fxSum(points: FxFlowPoint[]): { sum: number; missing: number; valid: number; provisional: number } {
   let sum = 0;
   let missing = 0;
+  let valid = 0;
+  let provisional = 0;
   for (const p of points) {
-    if (p.fxFlow === null) missing++;
-    else sum += p.fxFlow;
+    if (p.fxFlow === null) {
+      missing++;
+    } else {
+      sum += p.fxFlow;
+      valid++;
+      if (p.provisional) provisional++;
+    }
   }
-  return { sum, missing };
+  return { sum, missing, valid, provisional };
+}
+
+/**
+ * Faz 11b: `tarih` günündeki altın etkisi EVDS dışı (geçici) fiyatla mı hesaplandı?
+ * meta.goldPriceThrough = EVDS'in son günü; null → EVDS altın yok (tüm aralık yedek). Eski cache'te
+ * alan yoksa (undefined) işaret konmaz.
+ */
+function goldProvisionalAt(summary: SummaryResponse, tarih: string): boolean {
+  const through = summary.meta.goldPriceThrough;
+  if (through === undefined) return false;
+  if (through === null) return summary.meta.goldPriceSource === "external:yahoo-gcf";
+  return tarih > through;
 }
 
 /**
@@ -193,11 +234,19 @@ function fxLines(summary: SummaryResponse, s: Strings, lang: Lang): string[] {
   const last = fx[fx.length - 1];
   if (!last) return [`- ${s.fxLast}: ${s.na}`];
   const range = `${fmtDate(last.prevTarih, lang)} -> ${fmtDate(last.tarih, lang)}`;
-  const lastStr = last.fxFlow === null ? s.na : `${fmtSigned(last.fxFlow, lang)} ${s.unit}`;
+  const lastStr =
+    last.fxFlow === null
+      ? s.na
+      : `${fmtSigned(last.fxFlow, lang)} ${s.unit}${last.provisional ? s.provisionalTag : ""}`;
   const wtd = fxSum(fx.filter((p) => p.tarih > summary.meta.anchorDate));
   const mtd = fxSum(fx.filter((p) => p.tarih.slice(0, 7) === last.tarih.slice(0, 7)));
-  const wtdStr = `${fmtSigned(wtd.sum, lang)}${wtd.missing ? s.fxMissing(wtd.missing) : ""}`;
-  const mtdStr = `${fmtSigned(mtd.sum, lang)}${mtd.missing ? s.fxMissing(mtd.missing) : ""}`;
+  // Hiç geçerli seans yoksa toplam "+0,0" DEĞİL "veri yok" (Faz 11b: 02.12 mailinde ay içi +0,0 çıkıyordu).
+  const sumStr = (x: ReturnType<typeof fxSum>): string =>
+    `${x.valid === 0 ? s.na : fmtSigned(x.sum, lang)}${x.provisional ? s.fxProvisionalCount(x.provisional) : ""}${
+      x.missing ? s.fxMissing(x.missing) : ""
+    }`;
+  const wtdStr = sumStr(wtd);
+  const mtdStr = sumStr(mtd);
   return [
     `- ${s.fxLast} (${range}): ${lastStr}`,
     `- ${s.fxWtd} ${wtdStr} | ${s.fxMtd} ${mtdStr} ${s.unit}`,
@@ -227,16 +276,28 @@ function renderBlock(summary: SummaryResponse, lang: Lang, reportDate: string): 
     lines.push(s.levelOfficial(fmtLevel(summary.meta.anchorBrut, lang), fmtDate(summary.meta.anchorDate, lang)));
   }
   lines.push("");
+  // Faz 11b: devam eden dönem barının altın parçası geçici (EVDS dışı) fiyatla mı?
+  const ongoingProv = (p: FlowPoint | undefined): boolean =>
+    !!p && p.goldPriceEffect !== null && goldProvisionalAt(summary, p.tarih);
+  const wOngoing = ongoingPoint(summary.weeklyFlow);
+  const mOngoing = ongoingPoint(summary.monthlyFlow);
+  const fx = summary.fxFlow ?? [];
+  const anyProvisional = ongoingProv(wOngoing) || ongoingProv(mOngoing) || fx.some((p) => p.provisional);
+
   lines.push(s.weeklyHead);
   lines.push(flowLine(s.weeklyCompleted, lastCompleted(summary.weeklyFlow), s, lang, false));
-  lines.push(flowLine(s.weeklyOngoing, ongoingPoint(summary.weeklyFlow), s, lang, true));
+  lines.push(flowLine(s.weeklyOngoing, wOngoing, s, lang, true, ongoingProv(wOngoing)));
   lines.push("");
   lines.push(s.monthlyHead);
   lines.push(flowLine(s.monthlyCompleted, lastCompleted(summary.monthlyFlow), s, lang, false));
-  lines.push(flowLine(s.monthlyOngoing, ongoingPoint(summary.monthlyFlow), s, lang, true));
+  lines.push(flowLine(s.monthlyOngoing, mOngoing, s, lang, true, ongoingProv(mOngoing)));
   lines.push("");
   lines.push(s.fxHead);
   lines.push(...fxLines(summary, s, lang));
+  if (anyProvisional) {
+    const through = summary.meta.goldPriceThrough;
+    lines.push(s.provisionalNote(through ? fmtDate(through, lang) : null));
+  }
   lines.push("");
   lines.push(s.note);
   return lines.join("\n");

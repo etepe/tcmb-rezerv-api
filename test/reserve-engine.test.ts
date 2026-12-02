@@ -259,16 +259,18 @@ test("computeGoldPriceEffect: oran-bazlı kümülatif etki + çıpada 0", () => 
   assert.ok(Math.abs((by.get("2026-06-19")!.brutRezerv ?? 0) - 157.1) < 0.1, "brutRezerv korunur");
 });
 
-test("computeGoldPriceEffect: eksik gün en yakın önceki fiyatı alır", () => {
+test("computeGoldPriceEffect: seri İÇİ boşluk en yakın önceki fiyatı alır; serinin SONUNDAN sonrası null", () => {
   const daily = computeDailyNowcast(weeklyFixture, dailyFixture);
   const gold = new Map<string, number>([
     ["2026-06-12", 4000],
-    ["2026-06-16", 4200], // 17/18/19 yok -> en yakın önceki (4200) kullanılır
+    ["2026-06-16", 4200], // 17 yok -> seri içi boşluk: en yakın önceki (4200)
+    ["2026-06-18", 4100], // 19 yok ve seri 18'de bitiyor -> yayım gecikmesi: taşınmaz (Faz 11b)
   ]);
   const out = computeGoldPriceEffect(weeklyFixture, daily, gold);
   const by = new Map(out.map((d) => [d.tarih, d]));
-  const e = 72.08 * (4200 / 4000 - 1);
-  assert.ok(Math.abs((by.get("2026-06-19")!.goldPriceEffect ?? 0) - e) < 1e-9, "17/18/19 = 4200 etkisi");
+  assert.ok(Math.abs((by.get("2026-06-17")!.goldPriceEffect ?? 0) - 72.08 * (4200 / 4000 - 1)) < 1e-9, "17 = 4200 etkisi");
+  assert.ok(Math.abs((by.get("2026-06-18")!.goldPriceEffect ?? 0) - 72.08 * (4100 / 4000 - 1)) < 1e-9, "18 = 4100 etkisi");
+  assert.equal(by.get("2026-06-19")!.goldPriceEffect, null, "19 serinin sonundan sonra -> null (donmuş etki yok)");
 });
 
 test("computeGoldPriceEffect: boş harita / çıpa fiyatı yok -> tümü null (soft-fail)", () => {
@@ -548,4 +550,18 @@ test("computeFxFlow: < 2 nokta → []; boş harita → gold/fx null, delta dolu"
   const out = computeFxFlow(fxSwap, fxWeekly, new Map());
   assert.equal(out.length, 2);
   assert.ok(out.every((p) => p.goldPriceEffect === null && p.fxFlow === null && Number.isFinite(p.deltaNetHaric)));
+});
+
+test("computeFxFlow: primaryThrough sonrası çiftler provisional (Faz 11b); null → hepsi; verilmezse işaret yok", () => {
+  const lag = computeFxFlow(fxSwap, fxWeekly, fxGold, { primaryThrough: "2026-09-10" });
+  assert.equal(lag[0]!.provisional, undefined, "04→10 EVDS kapsamında");
+  assert.equal(lag[1]!.provisional, true, "10→11 EVDS son gününden sonra → geçici");
+  assert.ok(Math.abs((lag[1]!.fxFlow ?? 0) - -0.81) < 0.02, "değer aynı formülle hesaplanır");
+  const allFb = computeFxFlow(fxSwap, fxWeekly, fxGold, { primaryThrough: null });
+  assert.ok(allFb.every((p) => p.provisional === true), "EVDS altın yok → tüm çiftler geçici");
+  const plain = computeFxFlow(fxSwap, fxWeekly, fxGold);
+  assert.ok(plain.every((p) => !("provisional" in p)), "opts yok → alan yazılmaz");
+  // Altın etkisi null olan çift işaretlenmez (geçici değer yok).
+  const noGold = computeFxFlow(fxSwap, fxWeekly, new Map(), { primaryThrough: null });
+  assert.ok(noGold.every((p) => !("provisional" in p)), "gold null → işaret yok");
 });

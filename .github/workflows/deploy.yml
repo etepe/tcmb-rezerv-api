@@ -97,5 +97,5 @@ jobs:
           # Faz 11 — günlük net döviz alımı (fxFlow) sözleşmesi + altın fiyat kaynağı (EVDS tercih; Yahoo fallback kabul).
           echo "$SUM" | jq -e 'has("fxFlow") and (.fxFlow|type=="array")' >/dev/null
           echo "$SUM" | jq -e '.meta.goldPriceSource | IN("evds:altinpiyasa","external:yahoo-gcf","unavailable")' >/dev/null
-          echo "altın kaynağı: $(echo "$SUM" | jq -r .meta.goldPriceSource) · fxFlow nokta $(echo "$SUM" | jq -r '.fxFlow|length') · son fxFlow $(echo "$SUM" | jq -r '.fxFlow[-1].fxFlow')"
+          echo "altın kaynağı: $(echo "$SUM" | jq -r .meta.goldPriceSource) · EVDS altın son gün $(echo "$SUM" | jq -r .meta.goldPriceThrough) · fxFlow nokta $(echo "$SUM" | jq -r '.fxFlow|length') · son fxFlow $(echo "$SUM" | jq -r '.fxFlow[-1].fxFlow') (geçici: $(echo "$SUM" | jq -r '.fxFlow[-1].provisional // false'))"
           echo "summary OK — çıpa $(echo "$SUM" | jq -r .meta.anchorDate), son brüt $(echo "$SUM" | jq -r .daily[-1].brutRezerv), dolarizasyon nokta $(echo "$SUM" | jq -r '.dolarizasyon|length')"
