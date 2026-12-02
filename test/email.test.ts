@@ -368,6 +368,34 @@ test("email: fxFlow boş -> 'n/a'; null seans toplamdan düşer ve sayısı yaz�
     { lang: "tr", now: NOW },
   ).text;
   assert.ok(withNull.includes("- Son seans (31 Tem -> 03 Ağu): veri yok"), "null son seans → veri yok");
-  assert.ok(withNull.includes("- hafta içi +0,0 (1 seans altın fiyatı yok, hariç)"), "null seans hariç + sayı");
+  // Faz 11b: dönemde hiç geçerli seans yoksa toplam "+0,0" DEĞİL "veri yok" (02.12.2026 mailindeki hata).
+  assert.ok(withNull.includes("- hafta içi veri yok (1 seans altın fiyatı yok, hariç)"), "geçerli seans yok → veri yok + sayı");
+  assert.ok(!withNull.includes("+0,0"), "uydurma sıfır toplam yok");
   assert.ok(!withNull.includes("null"), "asla 'null' yazılmaz");
+});
+
+test("email: EVDS altın gecikmesi (Faz 11b) — geçici seans işaretli, toplamda sayılır, dipnot tarihli", () => {
+  const summary = makeSummary({
+    meta: { goldPriceSource: "evds:altinpiyasa", goldPriceThrough: "2026-07-31" },
+    fxFlow: [
+      { tarih: "2026-07-31", prevTarih: "2026-07-30", deltaNetHaric: 1.1, goldPriceEffect: 0.6, kamuDelta: 0.1, swapRevision: 0, fxFlow: 0.4 },
+      { tarih: "2026-08-03", prevTarih: "2026-07-31", deltaNetHaric: 0.3, goldPriceEffect: 0.9, kamuDelta: 0.2, swapRevision: 0, fxFlow: -0.8, provisional: true },
+    ],
+  });
+  const en = buildReserveEmail(summary, { lang: "en", now: NOW }).text;
+  assert.ok(en.includes("- Last session (31 Jul -> 03 Aug): -0.8 bn USD (provisional*)"), "son seans geçici işaretli");
+  assert.ok(en.includes("- week-to-date -0.8 (incl. 1 provisional*) | month-to-date -0.8 (incl. 1 provisional*) bn USD"), "toplamlar");
+  assert.ok(en.includes("* Provisional: EVDS gold price last published for 31 Jul;"), "dipnot EVDS son günüyle");
+  // Devam eden hafta/ay barının altın parçası da 03.08 (> 31.07) → geçici.
+  assert.ok(en.includes("- Week-to-date (31 Jul -> 03 Aug, nowcast): +1.5 bn USD | gold valuation +0.9 | other +0.6 (provisional*)"));
+  assert.ok(!en.includes("- Last completed week (24 Jul -> 31 Jul): +1.2 bn USD | gold valuation +0.7 | other +0.5 (provisional*)"), "tamamlanan hafta işaretsiz");
+  const tr = buildReserveEmail(summary, { lang: "tr", now: NOW }).text;
+  assert.ok(tr.includes("- Son seans (31 Tem -> 03 Ağu): -0,8 mlr USD (geçici*)"));
+  assert.ok(tr.includes("* Geçici: EVDS altın fiyatı en son 31 Tem için yayımlandı;"));
+  // EVDS güncel (through = son gün) → hiç işaret/dipnot yok.
+  const fresh = buildReserveEmail(
+    makeSummary({ meta: { goldPriceSource: "evds:altinpiyasa", goldPriceThrough: "2026-08-03" } }),
+    { lang: "en", now: NOW },
+  ).text;
+  assert.ok(!fresh.includes("provisional"), "EVDS güncelken işaret yok");
 });

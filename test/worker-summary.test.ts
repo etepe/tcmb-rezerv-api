@@ -68,10 +68,12 @@ const GOLD_EVDS_ITEMS = GOLD_ENTRIES.map(([iso, p]) => {
   const [y, m, d] = iso.split("-");
   return { Tarih: `${d}-${m}-${y}`, TP_ALTINPIYASA_AGORT03: String(p) };
 });
+// Faz 11b: Yahoo artık SAATLİK bar okunur; İstanbul seansı penceresine (06–11 UTC) düşen tek bar
+//   (08:00 UTC) → seans ortalaması = verilen fiyat.
 function goldChartResponse(entries: [string, number][]): Response {
   const timestamp = entries.map(([iso]) => {
     const [y, m, d] = iso.split("-").map(Number);
-    return Math.floor(Date.UTC(y!, m! - 1, d!) / 1000);
+    return Math.floor(Date.UTC(y!, m! - 1, d!, 8) / 1000);
   });
   const close = entries.map(([, p]) => p);
   return jsonResponse({ chart: { result: [{ timestamp, indicators: { quote: [{ close }] } }] } });
@@ -119,6 +121,29 @@ function mockFetchEvdsGoldEmpty(): typeof fetch {
     const url = String(typeof input === "object" && "url" in input ? input.url : input);
     if (url.includes("TP.ALTINPIYASA")) return Promise.resolve(jsonResponse({ items: [] }));
     if (url.includes("yahoo.com")) return Promise.resolve(goldChartResponse(GOLD_ENTRIES));
+    if (url.includes("TP.SWAPTEKTAR")) return Promise.resolve(jsonResponse({ items: SWAP_ITEMS }));
+    if (url.includes("TP.DOVVARNC")) return Promise.resolve(jsonResponse({ items: MB_ITEMS }));
+    if (url.includes("TP.MKNETHAR")) return Promise.resolve(jsonResponse({ items: FOREIGN_SEC_ITEMS }));
+    if (url.includes("TP.AB.A02")) return Promise.resolve(jsonResponse({ items: DAILY_ITEMS }));
+    if (url.includes("TP.HPBITABLO4.1")) return Promise.resolve(jsonResponse({ items: DOLAR_ITEMS }));
+    return Promise.resolve(jsonResponse({ items: WEEKLY_ITEMS }));
+  }) as typeof fetch;
+}
+
+/**
+ * Faz 11b — EVDS altın serisi yayım GECİKMESİNDE (17-06'dan sonrası yok; 18/19-06 rezerv verisi var).
+ * Yahoo fiyatları EVDS'in ~%1 PRİMLİ hali (vadeli baz) → oran zinciri bazı sadeleştirir, etkiler tam-EVDS
+ * senaryosuyla aynı çıkmalı. `yahooFails` → yedek de yok (gecikme günleri null kalmalı, TAŞINMAMALI).
+ */
+function mockFetchEvdsGoldLag(yahooFails = false): typeof fetch {
+  const lagged = GOLD_EVDS_ITEMS.filter((r) => r.Tarih !== "18-06-2026" && r.Tarih !== "19-06-2026");
+  const premium = GOLD_ENTRIES.map(([iso, p]): [string, number] => [iso, p * 1.01]);
+  return ((input: Request | string | URL) => {
+    const url = String(typeof input === "object" && "url" in input ? input.url : input);
+    if (url.includes("TP.ALTINPIYASA")) return Promise.resolve(jsonResponse({ items: lagged }));
+    if (url.includes("yahoo.com")) {
+      return Promise.resolve(yahooFails ? new Response("err", { status: 500 }) : goldChartResponse(premium));
+    }
     if (url.includes("TP.SWAPTEKTAR")) return Promise.resolve(jsonResponse({ items: SWAP_ITEMS }));
     if (url.includes("TP.DOVVARNC")) return Promise.resolve(jsonResponse({ items: MB_ITEMS }));
     if (url.includes("TP.MKNETHAR")) return Promise.resolve(jsonResponse({ items: FOREIGN_SEC_ITEMS }));
@@ -288,6 +313,7 @@ test("/api/summary: shape + nowcast kabul + meta", async () => {
         swapMbSource: string;
         swapMb: number;
         goldPriceSource: string;
+        goldPriceThrough: string | null;
         cached: boolean;
       };
     };
@@ -345,6 +371,7 @@ test("/api/summary: shape + nowcast kabul + meta", async () => {
 
     // altın-fiyat etkisi (Faz 6) — çıpa 12-06 fiyat 4000 → etki 0; 19-06 = 72.08×(4040/4000−1)=0.7208.
     assert.equal(body.meta.goldPriceSource, "evds:altinpiyasa", "altın kaynağı EVDS (Faz 11 tercih)");
+    assert.equal(body.meta.goldPriceThrough, "2026-06-19", "EVDS altın güncel (Faz 11b)");
     const gpe = new Map(body.daily.map((d) => [d.tarih, d.goldPriceEffect]));
     assert.ok(Math.abs((gpe.get("2026-06-12") ?? -1) - 0) < 1e-6, "çıpada altın etkisi 0");
     assert.ok(Math.abs((gpe.get("2026-06-19") ?? 0) - 0.7208) < 1e-4, "19-06 altın etkisi 0.7208");
@@ -608,6 +635,62 @@ test("/api/summary: EVDS altın serisi boş -> Yahoo GC=F fallback (external:yah
     const g19 = body.daily.find((d) => d.tarih === "2026-06-19")!.goldPriceEffect ?? 0;
     assert.ok(Math.abs(g19 - 0.7208) < 1e-4, "aynı fiyatlar → aynı etki");
     assert.ok(Math.abs((body.fxFlow[0]!.fxFlow ?? 0) - 7.425) < 1e-6, "fxFlow fallback fiyatıyla da hesaplanır");
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test("/api/summary: EVDS altın yayım gecikmesi -> son seanslar Yahoo oran zinciriyle DOLU + provisional (Faz 11b)", async () => {
+  const original = globalThis.fetch;
+  globalThis.fetch = mockFetchEvdsGoldLag();
+  try {
+    const { env } = makeEnv();
+    const res = await callSummary(env);
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as {
+      daily: { tarih: string; goldPriceEffect: number | null }[];
+      fxFlow: { tarih: string; fxFlow: number | null; goldPriceEffect: number | null; provisional?: boolean }[];
+      meta: { goldPriceSource: string; goldPriceThrough: string | null };
+    };
+    assert.equal(body.meta.goldPriceSource, "evds:altinpiyasa", "birincil kaynak hâlâ EVDS");
+    assert.equal(body.meta.goldPriceThrough, "2026-06-17", "EVDS son günü");
+    const fx = new Map(body.fxFlow.map((p) => [p.tarih, p]));
+    assert.equal(fx.get("2026-06-17")!.provisional, undefined, "12→17 EVDS kapsamında");
+    for (const d of ["2026-06-18", "2026-06-19"]) {
+      assert.equal(fx.get(d)!.provisional, true, `${d} geçici`);
+      assert.notEqual(fx.get(d)!.fxFlow, null, `${d} fxFlow artık dolu`);
+    }
+    // %1 baz oran zincirinde sadeleşir → tam-EVDS senaryosuyla aynı etki (19-06 = 0.7208).
+    const g19 = body.daily.find((d) => d.tarih === "2026-06-19")!.goldPriceEffect ?? 0;
+    assert.ok(Math.abs(g19 - 0.7208) < 1e-4, "kümülatif altın etkisi doğru (donmuş değil)");
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test("/api/summary: EVDS altın gecikmesi + Yahoo da yok -> gecikme günleri null (son fiyat TAŞINMAZ)", async () => {
+  const original = globalThis.fetch;
+  globalThis.fetch = mockFetchEvdsGoldLag(true);
+  try {
+    const { env } = makeEnv();
+    const res = await callSummary(env);
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as {
+      daily: { tarih: string; goldPriceEffect: number | null }[];
+      fxFlow: { tarih: string; fxFlow: number | null; provisional?: boolean }[];
+      weeklyFlow: { goldPriceEffect: number | null; nowcast?: boolean }[];
+      meta: { goldPriceSource: string; goldPriceThrough: string | null };
+    };
+    assert.equal(body.meta.goldPriceThrough, "2026-06-17");
+    const g = new Map(body.daily.map((d) => [d.tarih, d.goldPriceEffect]));
+    assert.notEqual(g.get("2026-06-17"), null, "EVDS kapsamı dolu");
+    assert.equal(g.get("2026-06-18"), null, "18-06 null (eskiden 17-06 değeri donuyordu)");
+    assert.equal(g.get("2026-06-19"), null, "19-06 null");
+    const fx = new Map(body.fxFlow.map((p) => [p.tarih, p]));
+    assert.equal(fx.get("2026-06-18")!.fxFlow, null);
+    assert.equal(fx.get("2026-06-19")!.fxFlow, null);
+    assert.ok(body.fxFlow.every((p) => !p.provisional), "geçici değer üretilmedi");
+    assert.equal(body.weeklyFlow.at(-1)!.goldPriceEffect, null, "devam eden hafta barı: ayrıştırma yok (sessiz yanlış değil)");
   } finally {
     globalThis.fetch = original;
   }

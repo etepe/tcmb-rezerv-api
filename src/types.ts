@@ -173,6 +173,13 @@ export interface SummaryMeta {
    *   - `unavailable`       : ikisi de yok → daily[].goldPriceEffect tümü null; çekirdek nowcast düşmez.
    */
   goldPriceSource: "evds:altinpiyasa" | "external:yahoo-gcf" | "unavailable";
+  /**
+   * Birincil (EVDS) altın fiyatının bulunduğu SON gün (ISO, Faz 11b). Bundan sonraki günler EVDS yayım
+   * gecikmesindedir: fiyatları Yahoo seans ortalamasıyla oran-zinciri yapılmış GEÇİCİ tahmindir
+   * (`FxFlowPoint.provisional`), yedek de yoksa null'dır. EVDS altın serisi hiç yoksa `null`.
+   * `latestDaily`'den gerideyse UI/mail "EVDS altın fiyatı X'ten beri bekleniyor" der.
+   */
+  goldPriceThrough?: string | null;
   /** Bu yanıt KV cache'ten mi geldi. */
   cached: boolean;
   /**
@@ -298,6 +305,12 @@ export interface FxFlowPoint {
   swapRevision: number;
   /** Net döviz alımı(+)/satımı(−) tahmini; gold ya da kamu null ise null. */
   fxFlow: number | null;
+  /**
+   * Faz 11b: altın etkisi EVDS DIŞI (Yahoo seans ortalaması) fiyatla hesaplandı → GEÇİCİ tahmin
+   * (backtest tipik sapma ~±0,4 mlr). EVDS yayımlayınca bir sonraki cache yenilemesinde EVDS'e döner.
+   * Yalnız `true` iken yazılır.
+   */
+  provisional?: true;
 }
 
 /**

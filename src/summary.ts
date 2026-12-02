@@ -17,7 +17,12 @@ import type {
   WeeklyResponse,
 } from "./types.ts";
 import { fetchSeries } from "./evds-client.ts";
-import { DEFAULT_GOLD_EVDS_CODE, fetchGoldUsdByDate, goldUsdByDateFromRows } from "./gold-client.ts";
+import {
+  DEFAULT_GOLD_EVDS_CODE,
+  fetchGoldUsdByDate,
+  goldUsdByDateFromRows,
+  spliceGoldPrices,
+} from "./gold-client.ts";
 import {
   computeDailyNowcast,
   computeDolarizasyon,
@@ -127,6 +132,13 @@ function ddMmYyyyToIso(s: string): string {
   return m ? `${m[3]}-${m[2]}-${m[1]}` : s;
 }
 
+/** ISO `yyyy-mm-dd` ± gün (UTC). */
+function addDaysIso(iso: string, days: number): string {
+  const d = new Date(`${iso}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + days);
+  return d.toISOString().slice(0, 10);
+}
+
 /** Varsayılan haftalık başlangıç (env > fallback). HTTP handler + cron paylaşır. */
 export function defaultStart(env: Env): string {
   return env.DEFAULT_WEEKLY_START ?? FALLBACK_START;
@@ -137,8 +149,9 @@ export function defaultStart(env: Env): string {
  * gövde (deploy öncesi ısıtılmış, DAILY_TTL'e kadar canlı) yeni sözleşmeyi karşılamaz → smoke
  * `has("fxFlow")` türü kontroller ve UI eski şekli görür. Sürüm anahtara girer; eski anahtarlar
  * TTL ile kendiliğinden düşer, cron yeni anahtarı ısıtır. (Faz 11 dersi: v1 → v2.)
+ * v3 (Faz 11b): meta.goldPriceThrough + FxFlowPoint.provisional (EVDS altın yayım gecikmesi).
  */
-const SUMMARY_CACHE_SCHEMA = "v2";
+const SUMMARY_CACHE_SCHEMA = "v3";
 
 /** KV cache anahtarı — /api/weekly. */
 export function weeklyKey(start: string, end: string): string {
@@ -236,30 +249,40 @@ export async function buildSummary(
   let daily = computeDailyNowcast(weekly, nowcastRows);
   const latestDaily = daily[daily.length - 1];
 
-  // 2b) Altın-fiyat etkisi (Faz 6 / Faz 11) — best-effort/soft-fail. Günlük altın fiyatı [start, end]
-  //     aralığında çekilir (Faz 8 haftalık ayrıştırma tarihsel Cuma fiyatlarını ister; tek geniş çekim
-  //     günlük computeGoldPriceEffect'e, haftalık/aylık akışa ve fxFlow'a hizmet eder).
-  //     Faz 11 sıra: (1) TCMB EVDS BİST USD/ons ağırlıklı ortalama (İstanbul seansı — TCMB değerleme
-  //     günüyle hizalı) → (2) boş/hatalıysa Yahoo GC=F fallback (NY kapanışı; günlük etkide zamanlama
-  //     kayması olabilir) → (3) ikisi de yoksa goldPriceEffect null + goldPriceSource "unavailable"
-  //     (çekirdek nowcast/NIR düşmez).
+  // 2b) Altın-fiyat etkisi (Faz 6 / Faz 11 / Faz 11b) — best-effort/soft-fail. Günlük altın fiyatı
+  //     [start, end] aralığında çekilir (Faz 8 haftalık ayrıştırma tarihsel Cuma fiyatlarını ister; tek
+  //     geniş çekim günlük computeGoldPriceEffect'e, haftalık/aylık akışa ve fxFlow'a hizmet eder).
+  //     Sıra: (1) TCMB EVDS BİST USD/ons ağırlıklı ortalama (İstanbul seansı — TCMB değerleme günüyle
+  //     hizalı; BİRİNCİL). (2) Faz 11b: EVDS serisi analitik bilançonun gerisindeyse (yayım gecikmesi —
+  //     2026-11-30/12-01'de 2 gün; fxFlow "veri yok" kalıyordu) EVDS'in son gününden sonrası Yahoo GC=F
+  //     İstanbul-seansı saatlik ortalamasıyla ORAN ZİNCİRİ yapılır (spliceGoldPrices) → bu günler
+  //     `provisional`; EVDS yayımlayınca sonraki cache yenilemesinde kendiliğinden EVDS'e döner.
+  //     EVDS tümden boş/hatalıysa tüm aralık Yahoo (eski fallback). (3) İkisi de yoksa null + "unavailable".
   let goldPriceSource: SummaryMeta["goldPriceSource"] = "unavailable";
-  let goldUsdByDate = new Map<string, number>();
+  let evdsGold = new Map<string, number>();
   try {
     const goldRows = await fetchSeries([goldEvdsCode(env)], start, end, env.TCMB_EVDS_KEY);
-    goldUsdByDate = goldUsdByDateFromRows(goldRows, goldEvdsCode(env));
-    if (goldUsdByDate.size > 0) goldPriceSource = "evds:altinpiyasa";
+    evdsGold = goldUsdByDateFromRows(goldRows, goldEvdsCode(env));
   } catch {
-    goldUsdByDate = new Map();
+    evdsGold = new Map();
   }
-  if (goldUsdByDate.size === 0) {
+  const evdsLast = evdsGold.size > 0 ? [...evdsGold.keys()].sort().pop()! : null;
+  // Rezerv verisinin son günü (A02 dolu son gün — nowcast ve fxFlow bu güne kadar uzanır).
+  const latestDataIso = latestDaily ? latestDaily.tarih : anchor.tarih;
+  let fallbackGold = new Map<string, number>();
+  if (evdsLast === null || evdsLast < latestDataIso) {
     try {
-      goldUsdByDate = await fetchGoldUsdByDate(ddMmYyyyToIso(start), ddMmYyyyToIso(end));
-      if (goldUsdByDate.size > 0) goldPriceSource = "external:yahoo-gcf";
+      // Gecikmede yalnız kısa pencere (EVDS son günü − 10 gün → bitiş): zincir halkası + boşluk günleri.
+      const fbStart = evdsLast === null ? ddMmYyyyToIso(start) : addDaysIso(evdsLast, -10);
+      fallbackGold = await fetchGoldUsdByDate(fbStart, ddMmYyyyToIso(end));
     } catch {
-      goldUsdByDate = new Map();
+      fallbackGold = new Map();
     }
   }
+  const spliced = spliceGoldPrices(evdsGold, fallbackGold);
+  const goldUsdByDate = spliced.prices;
+  if (evdsGold.size > 0) goldPriceSource = "evds:altinpiyasa";
+  else if (fallbackGold.size > 0) goldPriceSource = "external:yahoo-gcf";
   daily = computeGoldPriceEffect(weekly, daily, goldUsdByDate);
   // Hiç noktaya etki yazılamadıysa (oran kurulamadı) kaynağı "unavailable" tut.
   if (!daily.some((d) => d.goldPriceEffect !== null)) goldPriceSource = "unavailable";
@@ -299,7 +322,7 @@ export async function buildSummary(
     swap = split.points;
     swapMbSource = split.mbSource;
     swapMb = split.mb;
-    fxFlow = computeFxFlow(swap, weekly, goldUsdByDate);
+    fxFlow = computeFxFlow(swap, weekly, goldUsdByDate, { primaryThrough: spliced.through });
   } catch {
     swap = [];
     fxFlow = [];
@@ -330,6 +353,7 @@ export async function buildSummary(
     swapMbSource,
     swapMb,
     goldPriceSource,
+    goldPriceThrough: spliced.through,
     cached: false,
   };
   return { weekly, daily, dolarizasyon, swap, foreignSecurities, weeklyFlow, monthlyFlow, fxFlow, meta };

@@ -99,6 +99,12 @@ ypToplam = TP.HPBITABLO4.1/1000 ;  ypYurtici = TP.HPBITABLO4.2/1000
 #   İki günün fiyatı BİREBİR yoksa gold/fxFlow null (taşınan fiyat sahte akım üretir; sıfır uydurulmaz).
 #   Etiket: `tarih` = dönem SONU (prev→tarih). Analist tabloları çoğunlukla dönem BAŞI etiketler (1 gün kaydır).
 #   Doğrulama (2026-09-04..11, bağımsız analist günlük serisi): 5/5 gün ≤0,07 mlr (10→11.09: −0,81 vs −0,81).
+#   Faz 11b — EVDS altın YAYIM GECİKMESİ: EVDS'in son altın gününden (meta.goldPriceThrough) sonraki günler
+#   Yahoo GC=F SAATLİK barların İstanbul seansı (06–11 UTC) ortalamasıyla ORAN ZİNCİRİ yapılır
+#   (spliceGoldPrices: fiyat(d) = EVDS(K) × yahoo(d)/yahoo(K), K = ortak son gün) → FxFlowPoint.provisional.
+#   Backtest (260 seans): seans ortalaması MAE 0,62 / medyan 0,40 mlr (Yahoo günlük kapanış: 1,33 / 1,02) —
+#   EVDS'in yerini TUTMAZ, yalnız geçici. EVDS yayımlayınca sonraki cache yenilemesinde kendiliğinden düzelir.
+#   Serinin SONUNDAN sonra son fiyat TAŞINMAZ (priceOnOrBefore → null); seri içi tatil boşluğu taşınır.
 ```
 **Doğrulama referansı (kabul testi):** çıpa 12-06-2026 toplam=152.08; nowcast 17/18/19-06 = 164.2 / 159.4 / 157.1.
 Baz 27-02-2026 = toplam 210.3 / altın 136.8 / döviz 73.4.
@@ -115,6 +121,18 @@ geriye dönük yeniden çıpalarız; analist yayım-takvimi gecikmesiyle bir ön
 - **Erişim:** sayfa **public** (Cloudflare Access gating yok).
 
 ## Current Status
+- Phase **11b** (2026-12-02 · hata düzeltme): "Net döviz alımı" 30.11 ve 01.12 seanslarında "veri yok" —
+  EVDS `TP.ALTINPIYASA.AGORT03` 27.11'den sonra güncellenmedi (normalde ertesi gün gelir; 2 gündür yok) ve
+  fxFlow kuralı gereği null kaldı. Ayrıca `priceOnOrBefore` son fiyatı İLERİ TAŞIDIĞI için günlük kümülatif
+  altın etkisi 27.11'de DONMUŞTU (haftalık/aylık nowcast'ta altın hareketi sessizce "diğer"e karışıyordu) ve
+  mail ay-içi toplamı geçerli seans yokken "+0,0" yazıyordu. Düzeltme: gecikme günleri Yahoo İstanbul-seansı
+  saatlik ortalamasıyla oran zinciri (`spliceGoldPrices`, `sessionMeanByDate`) → `provisional`; Yahoo fallback
+  günlük NY kapanışından seans ortalamasına geçti (hata yarıya indi); son fiyat seri sonundan öteye taşınmaz;
+  `meta.goldPriceThrough`; mail "(geçici*)" + dipnot, "veri yok" toplamı; UI soluk/kesikli geçici bar +
+  aside rozeti. `SUMMARY_CACHE_SCHEMA` v3. Kenar durumu: ABD tatilinde (27.11 Şükran Günü ertesi) COMEX
+  İstanbul seansında kapalı → zincir halkası en yakın ortak güne (25.11) kayar, belirsizlik artar.
+  typecheck ✅ · 63/63 test ✅ · dry-run ✅. **Açık:** EVDS serisinin neden durduğu (gecikme mi, kod değişikliği
+  mi) anahtarla teyit edilmeli; kod değiştiyse `GOLD_EVDS_CODE` env ile güncellenir.
 - Phase **11** (2026-09-15 · kontrol + düzeltme): "Rezerv ve döviz satış rakamları" bağımsız analist sitesiyle
   karşılaştırıldı. SEVİYELER birebir tutuyor (brüt/net dış varlık/yerli swap). GÜNLÜK DÖVİZ AKIŞI iki sebeple
   yanlıştı: (1) altın fiyatı Yahoo GC=F NY kapanışı (İstanbul seansından ~6 sa sonra, ABD tatili boş) → günlük
@@ -241,7 +259,7 @@ geriye dönük yeniden çıpalarız; analist yayım-takvimi gecikmesiyle bir ön
   **Deploy sonrası kontrol (2026-09-15 · CANLI ✅):** `meta.goldPriceSource` = "evds:altinpiyasa" DOĞRULANDI
   (seri kodu çalışıyor); canlı fxFlow 04→11.09: +1,39 / −1,51 / +0,71 / −0,32 / −0,81 (referans +1,33 / −1,51 /
   +0,69 / −0,32 / −0,81). İlk deploy'da smoke, KV'deki deploy-öncesi (fxFlow'suz) 1 saatlik cache'i okuyup düştü →
-  `SUMMARY_CACHE_SCHEMA` ("v2") anahtara eklendi; **SummaryResponse'a alan eklenince sürümü ARTIR.**
+  `SUMMARY_CACHE_SCHEMA` ("v2") anahtara eklendi; **SummaryResponse'a alan eklenince sürümü ARTIR** (Faz 11b → "v3").
 - Blocked by: yok. **Çekirdek dashboard + sertleştirme + Faz 5 swap + Faz 6 altın-fiyat + Faz 7 YDY menkul kıymet + Faz 8 haftalık + Faz 9 aylık rezerv değişimi (API+UI) + Faz 10 günlük mail (API) + Faz 11 net döviz alımı (API+UI) TAMAM.**
 
 ## Development Commands
@@ -266,7 +284,7 @@ pnpm build && wrangler pages deploy dist  # ya da mevcut Pages projesine route
 | Module | Path | Status | Agent |
 |---|---|---|---|
 | M-001 evds-client | `src/evds-client.ts` | ✅ Faz 1-3 (haftalık + günlük + YP mevduat; generic) | sonnet |
-| M-001b gold-client | `src/gold-client.ts` | ✅ Faz 6/11 (altın fiyatı: EVDS `TP.ALTINPIYASA.AGORT03` satır→harita (saf) TERCİH; Yahoo GC=F yalnız FALLBACK — EVDS-only'a dar istisna, soft-fail) | opus |
+| M-001b gold-client | `src/gold-client.ts` | ✅ Faz 6/11/11b (altın fiyatı: EVDS `TP.ALTINPIYASA.AGORT03` satır→harita (saf) TERCİH; Yahoo GC=F saatlik İstanbul-seansı ortalaması yalnız FALLBACK + EVDS gecikmesinde `spliceGoldPrices` oran zinciri (geçici) — EVDS-only'a dar istisna, soft-fail) | opus |
 | M-002 reserve-engine | `src/reserve-engine.ts` | ✅ Faz 1-11 (`computeWeekly`/`weeklyMeta`/`computeDailyNowcast`/`computeDolarizasyon`/`computeSwapSplit`(+kamu)/`computeGoldPriceEffect`/`computeForeignSecurities`/`computeWeeklyFlow`/`computeMonthlyFlow`/`computeFxFlow`) | opus |
 | M-003 api-worker | `src/index.ts` (+ `src/summary.ts`) | ✅ Faz 1-11 (`/api/weekly` + `/api/summary` [+ `dolarizasyon`/`swap`/`goldPriceEffect`/`foreignSecurities`/`weeklyFlow`/`monthlyFlow`/`fxFlow` soft-fail]; fetch+compute+cache `summary.ts`'te, HTTP+cron paylaşır) | sonnet |
 | M-004 dashboard-ui | tqrlab.com repo: `src/components/reserve/*` (`ReserveDashboard`/`AreaChart`/`MetricCards`/`Dolarizasyon`/`SwapCard` + Faz 5: `AsideMetricCard`/`ReserveChangeBars`/`NirChart`/`SwapTrendChart`/`utils` + Faz 11: `FxFlowBars`) | ✅ Faz 1-11 (CANLI; light-tema paylaşım/PDF; Faz 5 redesign: main+aside, otomatik swap, yeni grafikler; Faz 11 net döviz alımı) | sonnet |
@@ -292,6 +310,9 @@ pnpm build && wrangler pages deploy dist  # ya da mevcut Pages projesine route
 - ❌ "Δbrüt − altın fiyat etkisi"ni **döviz alımı/satışı** diye sunma (Faz 11 dersi): brüt, banka döviz mevduatı (A14),
   dış yükümlülük (A11) ve yerli banka swapıyla da değişir. Döviz akışı için `fxFlow` (swap hariç net tabanlı) kullan.
 - ❌ Günlük altın etkisinde NY kapanışlı/ABD-takvimli fiyat (Yahoo GC=F) **birincil** kaynak olarak kullanma — TCMB değerleme
-  günüyle hizasız (işaret bile ters çıkabilir). EVDS İstanbul seansı serisi birincil; Yahoo yalnız fallback.
+  günüyle hizasız (işaret bile ters çıkabilir). EVDS İstanbul seansı serisi birincil; Yahoo yalnız fallback ve yalnız
+  İstanbul-seansı saatlik ortalaması (günlük kapanış DEĞİL) — her zaman `provisional` işaretli.
+- ❌ Altın fiyat serisinin SONUNDAN sonra son fiyatı ileri taşıma (Faz 11b dersi): etki donar, altın hareketi "diğer"e
+  karışır. Yedek fiyat yoksa null; seri içi tatil boşluğu taşınabilir. Yedek ile EVDS'i aynı orana karıştırma — oran zinciri kullan.
 - ❌ Fazın ötesine geçme. Faz 1 deploy edilip gözden geçirilmeden Faz 2 kodu yazma (BDUF yok).
 - ❌ Jenerik "admin template" görünümü. tqrlab token'ları + DM Sans/JetBrains Mono + sol-kenarlıklı kartlar şart.

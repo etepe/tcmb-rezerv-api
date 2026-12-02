@@ -200,8 +200,15 @@ export function computeDailyNowcast(
   }));
 }
 
-/** ISO tarih anahtarlı altın fiyatı haritasında, `iso`'ya eşit/önceki en yakın fiyat (USD/ons). */
+/**
+ * ISO tarih anahtarlı altın fiyatı haritasında, `iso`'ya eşit/önceki en yakın fiyat (USD/ons).
+ * Seri İÇİNDEKİ boşluk (arife/yarım gün) en yakın önceki fiyatla geçilir; ama `iso` serinin SON
+ * tarihinden sonraysa (yayım gecikmesi) null döner — son fiyatı ileri taşımak altın hareketini
+ * sessizce "diğer"e iter (Faz 11b; 30.11–01.12.2026'da etki 27.11'de donmuştu).
+ */
 function priceOnOrBefore(sortedDates: string[], byDate: Map<string, number>, iso: string): number | null {
+  const lastDate = sortedDates[sortedDates.length - 1];
+  if (lastDate === undefined || iso > lastDate) return null;
   let chosen: number | null = null;
   for (const d of sortedDates) {
     if (d <= iso) chosen = byDate.get(d) ?? chosen;
@@ -222,6 +229,7 @@ function priceOnOrBefore(sortedDates: string[], byDate: Map<string, number>, iso
  *
  * - `goldUsdByDate`: ISO tarih → altın fiyatı (USD/ons), harici kaynaktan (EVDS-dışı).
  * - Çıpa fiyatı ya da o güne ait fiyat yoksa (en yakın önceki de yoksa) o nokta `null` kalır.
+ * - Fiyat serisinin son gününden SONRAKİ günler `null` (yayım gecikmesinde son fiyat taşınmaz).
  * - Çıpa altını yoksa/0 ise tüm etkiler `null` (anlamlı oran kurulamaz).
  * - Saf: yeni dizi döner; girdeki diğer alanlar korunur. Soft-fail dostu (boş harita → hepsi null).
  */
@@ -546,6 +554,9 @@ export function computeSwapSplit(
  *
  * - Her iki günün altın fiyatı da harita'da BİREBİR (tarih eşleşmeli) olmalı; yoksa gold + fxFlow null
  *   (tatil/yayım gecikmesinde sıfır uydurulmaz — taşınan fiyat sahte akım üretir).
+ * - `opts.primaryThrough` (Faz 11b): EVDS fiyatının son günü. Harita bu günden sonrası için yedek
+ *   (Yahoo seans ortalaması, oran zinciri) içeriyorsa o çiftler `provisional: true` işaretlenir;
+ *   `null` → birincil hiç yok, tüm hesaplanan çiftler geçici. Verilmezse işaret konmaz.
  * - kamu (A10) iki günden birinde yoksa kamuDelta + fxFlow null.
  * - Ardışık MEVCUT swap noktaları eşlenir (atlanan gün varsa akım o güne yığılır). < 2 nokta → [].
  * - fxFlow altın MİKTAR hareketini ve döviz paritesini içerir (caveat UI/mail'de korunur).
@@ -554,7 +565,13 @@ export function computeFxFlow(
   swap: SwapPoint[],
   weekly: WeeklyPoint[],
   goldUsdByDate: Map<string, number>,
+  opts?: { primaryThrough?: string | null },
 ): FxFlowPoint[] {
+  // Faz 11b: birincil (EVDS) fiyatın son günü verilirse, altın etkisi bundan SONRAKİ bir güne uzanan
+  // çift (ya da birincil hiç yoksa her çift) yedek fiyat kullanır → `provisional: true`.
+  const through = opts?.primaryThrough;
+  const isProvisional = (cur: string): boolean =>
+    through === undefined ? false : through === null ? true : cur > through;
   const sortedWeekly = [...weekly].sort((a, b) => a.tarih.localeCompare(b.tarih));
   const sortedSwap = [...swap].sort((a, b) => a.tarih.localeCompare(b.tarih));
   const sortedGold = [...goldUsdByDate.keys()].sort();
@@ -601,6 +618,7 @@ export function computeFxFlow(
       kamuDelta,
       swapRevision,
       fxFlow,
+      ...(goldPriceEffect !== null && isProvisional(cur.tarih) ? { provisional: true as const } : {}),
     });
   }
   return out;
